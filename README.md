@@ -70,7 +70,35 @@ Os dois nunca ficam na placa ao mesmo tempo (o programa descarrega um antes de c
 
 **Chaves de nuvem (opcional):** [Groq](https://console.groq.com/keys) e [Gemini](https://aistudio.google.com/app/apikey), cole em **Configurações** e clique em **Testar**.
 
-## 5. Privacidade
+## 5. Usar pelo Claude (MCP)
+
+O programa tem um servidor [MCP](https://modelcontextprotocol.io): dá pra pedir os cortes conversando com o Claude Code, o Claude Desktop ou outro assistente que aceite MCP. Ele fala com o mesmo programa da interface (e liga ele sozinho, sem abrir o navegador se estiver fechado), então o que o assistente fizer aparece na tela também.
+
+Pelo código:
+
+```powershell
+claude mcp add cortes-gratis -- F:\cortes-gratis\.venv\Scripts\python.exe -m cortes_gratis --mcp
+```
+
+Pelo instalador (troque pela pasta onde instalou):
+
+```powershell
+claude mcp add cortes-gratis -- "C:\Users\VOCE\AppData\Local\Programs\Cortes Gratis\Cortes Gratis.exe" --mcp
+```
+
+Ferramentas: `cortar_live`, `aguardar`, `ver_projeto`, `listar_projetos`, `aprovar_trechos`, `ajustar_clipe`, `corrigir_legenda`, `buscar_fala`, `criar_clipe`, `tirar_clipe`, `cancelar`, `tentar_de_novo` e `estado`. Exemplos de pedido:
+
+- "Corta a VOD tal das 2h às 3h no layout câmera."
+- "No clipe 3, o Whisper escreveu DGELET, era 'the jet'. Corrige."
+- "Acha quando ele fala 'não acredito' e faz um clipe de 30 s começando 5 s antes."
+
+### Agente local (sem nuvem)
+
+Dá pra usar um modelo local como editor em vez do Claude. Recomendado: **`qwen3:8b`** (~5 GB de VRAM, o melhor em chamar ferramentas nessa faixa), num cliente que aceite MCP: o [LM Studio](https://lmstudio.ai) ou o `ollmcp` (pode usar o Ollama do próprio programa, porta 11435). As instruções prontas pro modelo vêm no MCP como o prompt **`editor_de_cortes`**: use como prompt de sistema.
+
+Funciona em sequência numa placa de 10 GB: primeiro o programa faz os cortes (Whisper e as IAs de nota e imagem), e ao terminar tira as IAs dele da placa; aí o agente entra pra editar.
+
+## 6. Privacidade
 
 | O quê | Pra onde |
 |---|---|
@@ -83,7 +111,7 @@ Os dois nunca ficam na placa ao mesmo tempo (o programa descarrega um antes de c
 
 **Clipe dos outros:** prefira canais que liberam corte, dê crédito (o programa já põe o @ do streamer) e não poste de quem pede pra tirar.
 
-## 6. Problemas comuns
+## 7. Problemas comuns
 
 | Problema | O que fazer |
 |---|---|
@@ -95,7 +123,7 @@ Os dois nunca ficam na placa ao mesmo tempo (o programa descarrega um antes de c
 
 O registro de cada corte fica em **Ver registro** e em `dados\projetos\<projeto>\projeto.json`.
 
-## 7. Código
+## 8. Código
 
 ```
 cortes_gratis/

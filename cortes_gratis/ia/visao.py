@@ -48,7 +48,7 @@ def _pedir_gemini(p: Provedor, texto: str, imagens: list[bytes]) -> str:
         {"type": "image_url",
          "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(i).decode()}}
         for i in imagens]
-    corpo = {"model": p.modelo, "temperature": 0.2,
+    corpo = {"model": p.modelo, "temperature": 0,
              "response_format": {"type": "json_object"},
              "messages": [{"role": "user", "content": conteudo}]}
     from .cliente import _requisicao
@@ -60,7 +60,7 @@ def _pedir_ollama(url_cfg: str, modelo: str, texto: str, imagens: list[bytes]) -
     # API nativa do Ollama: deixa aumentar o contexto (num_ctx). Com o padrão
     # (4096), 4 imagens estouram o limite no Qwen3-VL.
     corpo = {"model": modelo, "stream": False, "format": "json",
-             "options": {"temperature": 0.2, "num_ctx": 8192},
+             "options": {"temperature": 0, "seed": 42, "num_ctx": 8192},
              "messages": [{"role": "user", "content": texto,
                            "images": [base64.b64encode(i).decode() for i in imagens]}]}
     req = urllib.request.Request(ollama_local.base_api(url_cfg) + "/api/chat",
@@ -105,6 +105,20 @@ class Visao:
         return saida
 
     def perguntar(self, texto: str, imagens: list[bytes]) -> dict:
+        # Mesmos quadros e mesma pergunta: devolve a resposta guardada.
+        import hashlib
+        from .cliente import _chave_cache, cache_gravar, cache_ler
+        chave = _chave_cache("visao-v1", texto, *(hashlib.sha256(i).hexdigest() for i in imagens))
+        guardado = cache_ler(chave)
+        if guardado and isinstance(guardado.get("dados"), dict):
+            rot = guardado.get("rotulo", "?") + " (guardada)"
+            self.usadas[rot] = self.usadas.get(rot, 0) + 1
+            return guardado["dados"]
+        dados, rotulo = self._perguntar(texto, imagens)
+        cache_gravar(chave, {"rotulo": rotulo, "dados": dados})
+        return dados
+
+    def _perguntar(self, texto: str, imagens: list[bytes]) -> tuple[dict, str]:
         erros = []
         for nome in self._ordem():
             pc = self.cfg["ia"][nome]
@@ -129,7 +143,7 @@ class Visao:
                 dados = extrair_json(resposta)
                 if isinstance(dados, dict):
                     self.usadas[rotulo] = self.usadas.get(rotulo, 0) + 1
-                    return dados
+                    return dados, rotulo
                 erros.append(f"{nome}: resposta fora do formato")
             except ErroCota:
                 self.aviso(f"{NOMES.get(nome, nome)}: cota de imagens esgotada, passando pra próxima")

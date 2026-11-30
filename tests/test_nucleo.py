@@ -166,9 +166,12 @@ def test_cadeia_pula_ia_sem_chave_e_cota(monkeypatch):
 
     monkeypatch.setattr(cliente.Provedor, "conversar", cota)
     cad = cliente.Cadeia(cfg, lambda m: None)
-    assert cad.pedir_json("s", "u") == {"ok": 1}
-    assert cad.pedir_json("s", "u") == {"ok": 1}
+    assert cad.pedir_json("s", "u2") == {"ok": 1}
+    assert cad.pedir_json("s", "u3") == {"ok": 1}
     assert chamadas == ["groq", "gemini", "gemini"]  # 2ª vez nem tenta o Groq
+    # A mesma pergunta de novo vem do cache, sem chamar IA nenhuma
+    assert cad.pedir_json("s", "u3") == {"ok": 1}
+    assert chamadas == ["groq", "gemini", "gemini"]
 
 
 def test_casar_tolera_id_errado_e_objeto_solto():
@@ -310,3 +313,94 @@ def test_legenda_desligada_e_srt():
     srt = corte.montar_srt(pal, 9.0, 20.0)
     assert srt.startswith("1\n00:00:01,000 --> 00:00:02,400\nnão acreditaram.")
     assert "2\n00:00:03,000 --> " in srt
+
+
+def _live_falsa(segundos: int, inicio: float, semente: int = 7):
+    """Volume e falas sintéticos de uma live, com momentos animados espalhados."""
+    import random
+    r = random.Random(semente)
+    db = [-32.0 + r.uniform(-3, 3) for _ in range(segundos)]
+    frases = []
+    t = 5
+    while t < segundos - 10:
+        animado = r.random() < 0.08
+        texto = "caralho não acredito kkkk" if animado else "vamos ali pegar o carro agora"
+        if animado:
+            for k in range(t, min(t + 6, segundos)):
+                db[k] = -12.0
+        palavras = [{"i": inicio + t + 0.3 * j, "f": inicio + t + 0.3 * j + 0.25, "p": w}
+                    for j, w in enumerate(texto.split())]
+        frases.append({"i": inicio + t, "f": inicio + t + 2.5, "texto": texto, "palavras": palavras})
+        t += r.randint(4, 12)
+    return frases, db
+
+
+def test_mesma_hora_da_os_mesmos_trechos_com_1h_ou_2h():
+    """Rodar 6:00–7:00 ou 6:00–8:00: a 1ª hora tem de dar os mesmos candidatos
+    (menos perto da emenda, onde a janela do volume enxerga a hora seguinte)."""
+    ini = 6 * 3600.0
+    frases, db = _live_falsa(7200, ini)
+    uma = candidatos.achar([f for f in frases if f["i"] < ini + 3600],
+                           {"deslocamento": ini, "db": db[:3600]}, quantos=24)
+    duas = candidatos.achar(frases, {"deslocamento": ini, "db": db}, quantos=24)
+    longe_da_emenda = lambda c: c["fim"] < ini + 3600 - 400
+    a = [(c["inicio"], c["fim"]) for c in uma if longe_da_emenda(c)]
+    b = [(c["inicio"], c["fim"]) for c in duas if longe_da_emenda(c)]
+    assert a and a == b
+    # e a 2ª hora não "rouba" vaga: cota por bloco de 10 min
+    assert len(duas) >= 2 * len([c for c in uma if c["inicio"] < ini + 3000])
+
+
+def test_blocos_da_transcricao_presos_ao_relogio():
+    import numpy as np
+    from cortes_gratis import analise
+    taxa = 100  # taxa baixa só pro teste
+    sinal = np.ones(int(2000 * taxa), dtype=np.float32)
+    sinal[int(595 * taxa):int(596 * taxa)] = 0.0   # silêncio perto da marca de 10 min (600 s)
+    blocos = analise.blocos_do_relogio(sinal, 0.0, taxa)
+    assert abs(blocos[0][1] / taxa - 595.5) < 0.6  # corta no silêncio, não em 600 exato
+    # começando em outro ponto, a divisa cai no mesmo segundo do vídeo
+    outro = analise.blocos_do_relogio(sinal[int(100 * taxa):], 100.0, taxa)
+    assert abs((outro[0][1] / taxa + 100) - 595.5) < 0.6
+
+
+def _projeto_falso(tmp_path):
+    import json
+    from cortes_gratis import pipeline
+    pasta = tmp_path / "proj"
+    pasta.mkdir()
+    frases = [
+        {"i": 100.0, "f": 102.0, "texto": "olha o DGELET ali",
+         "palavras": [{"i": 100.0, "f": 100.3, "p": "olha"}, {"i": 100.3, "f": 100.5, "p": "o"},
+                      {"i": 100.5, "f": 101.2, "p": "DGELET"}, {"i": 101.2, "f": 102.0, "p": "ali"}]},
+        {"i": 300.0, "f": 301.0, "texto": "Não acreditaram!",
+         "palavras": [{"i": 300.0, "f": 300.4, "p": "Não"}, {"i": 300.4, "f": 301.0, "p": "acreditaram!"}]},
+    ]
+    (pasta / "transcricao.json").write_text(json.dumps(frases), "utf-8")
+    p = pipeline.Projeto(pasta)
+    p.dados = {"candidatos": [{"id": 1, "inicio": 95.0, "fim": 130.0, "nota": 7}], "clipes": [], "log": []}
+    p.salvar()
+    return p
+
+
+def test_corrigir_legenda_troca_palavras_so_dentro_do_clipe(tmp_path):
+    from cortes_gratis import pipeline
+    p = _projeto_falso(tmp_path)
+    assert pipeline.corrigir_legenda(p, 1, [{"de": "dgelet", "para": "the jet"}]) == 1
+    frases = p.ler("transcricao.json")
+    assert frases[0]["texto"] == "olha o the jet ali"
+    # várias palavras viram uma; fora do clipe (300 s) não mexe
+    assert pipeline.corrigir_legenda(p, 1, [{"de": "o the jet", "para": "o jato"}]) == 1
+    assert pipeline.corrigir_legenda(p, 1, [{"de": "acreditaram", "para": "x"}]) == 0
+    frases = p.ler("transcricao.json")
+    assert frases[0]["texto"] == "olha o jato ali" and frases[1]["texto"] == "Não acreditaram!"
+
+
+def test_buscar_fala_e_trecho_manual(tmp_path):
+    from cortes_gratis import pipeline
+    p = _projeto_falso(tmp_path)
+    achadas = pipeline.buscar_fala(p, "nao ACREDITARAM")
+    assert len(achadas) == 1 and achadas[0]["inicio"] == 300.0
+    cid = pipeline.novo_trecho(p, 295.0, 320.0, "Não acreditaram", "eles não acreditaram")
+    c = [x for x in p.dados["candidatos"] if x["id"] == cid][0]
+    assert cid == 2 and c["manual"] and c["gancho"] == "ELES NÃO ACREDITARAM"

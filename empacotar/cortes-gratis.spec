@@ -17,6 +17,8 @@ hiddenimports = (
     + collect_submodules("uvicorn")
     + collect_submodules("curl_cffi")              # o yt-dlp importa só na hora
     + ["hf_xet"]                                   # download rápido do Whisper (importado só na hora)
+    + collect_submodules("mcp")                    # servidor MCP (--mcp)
+    + ["cortes_gratis.mcp_servidor"]
     + ["cortes_gratis.servidor"]
 )
 

@@ -115,6 +115,22 @@ def baixar_trecho_wav(link: str, wav: Path, ini: float, fim: float, progresso: P
     Não usa o download por trecho do yt-dlp: ele pula com -ss antes do -i e,
     no HLS (Kick, Twitch), às vezes começa até ~12 s antes do pedido. Aí toda a
     transcrição fica deslocada e a legenda sai atrasada."""
+    from . import corte
+    ultimo = ""
+    for tentativa in range(2):
+        if tentativa:  # 2ª vez: pede um endereço novo do vídeo (o guardado pode ter expirado)
+            corte._cache_link.pop((link, FORMATO_AUDIO), None)
+            corte._cache_inicio.clear()
+            progresso(0.0, "O download falhou; tentando de novo com um endereço novo...")
+        ultimo = _baixar_trecho_uma_vez(link, wav, ini, fim, progresso)
+        if not ultimo:
+            return
+    raise RuntimeError("Não deu pra baixar o áudio do trecho. " + ultimo)
+
+
+def _baixar_trecho_uma_vez(link: str, wav: Path, ini: float, fim: float,
+                           progresso: Progresso) -> str:
+    """Uma tentativa. Devolve "" se deu certo, ou o motivo da falha."""
     import subprocess
     import time
     from . import corte
@@ -124,20 +140,27 @@ def baixar_trecho_wav(link: str, wav: Path, ini: float, fim: float, progresso: P
     args = [ferramentas.caminho_ffmpeg() or "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-copyts", *ent, "-ss", f"{exato:.3f}", "-t", f"{dur:.3f}",
             "-vn", "-ac", "1", "-ar", str(TAXA), "-c:a", "pcm_s16le", str(wav)]
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                            creationflags=ferramentas.SEM_JANELA)
-    total = dur * TAXA * 2
-    try:
-        while proc.poll() is None:
-            feito = wav.stat().st_size if wav.exists() else 0
-            progresso(min(feito / total, 1.0), f"Baixando o áudio: {feito / total:.0%}")
-            time.sleep(1)
-    except BaseException:  # cancelado no meio: não deixa o ffmpeg baixando sozinho
-        proc.kill()
-        raise
-    erro = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-    if proc.returncode != 0 or not wav.exists() or wav.stat().st_size < TAXA * 2:
-        raise RuntimeError("Não deu pra baixar o áudio do trecho. " + erro[-500:])
+    # Os erros do ffmpeg vão pra um arquivo: um "cano" que ninguém lê durante o
+    # download pode encher e travar o ffmpeg.
+    log = wav.with_suffix(".ffmpeg.txt")
+    with open(log, "wb") as saida_erro:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=saida_erro,
+                                creationflags=ferramentas.SEM_JANELA)
+        total = dur * TAXA * 2
+        try:
+            while proc.poll() is None:
+                feito = wav.stat().st_size if wav.exists() else 0
+                progresso(min(feito / total, 1.0), f"Baixando o áudio: {feito / total:.0%}")
+                time.sleep(1)
+        except BaseException:  # cancelado no meio: não deixa o ffmpeg baixando sozinho
+            proc.kill()
+            raise
+    erro = log.read_text(encoding="utf-8", errors="replace").strip() if log.exists() else ""
+    log.unlink(missing_ok=True)
+    tamanho = wav.stat().st_size if wav.exists() else 0
+    if proc.returncode != 0 or tamanho < TAXA * 2:
+        return f"(ffmpeg saiu com código {proc.returncode}, {tamanho} bytes) {erro[-500:]}".strip()
+    return ""
 
 
 def para_wav(origem: Path, wav: Path, ini: float | None = None, fim: float | None = None) -> None:
@@ -184,6 +207,36 @@ def escolher_modelo(cfg_whisper: dict, usa_gpu: bool) -> str:
     return "large-v3-turbo" if usa_gpu else "small"
 
 
+# A transcrição é feita em blocos presos ao relógio da live (a cada 10 min:
+# 0:00, 0:10, 0:20...). Assim o mesmo pedaço gera o mesmo texto, de onde quer
+# que a análise comece: rodar 1 h ou 2 h dá a mesma transcrição na hora em
+# comum. O corte fica no ponto mais quieto perto da marca, pra não partir frase.
+BLOCO = 600.0
+PROCURA_CORTE = 10.0  # procura o silêncio até 10 s antes ou depois da marca
+
+
+def blocos_do_relogio(audio: np.ndarray, deslocamento: float, taxa: int = TAXA) -> list[tuple[int, int]]:
+    """Pedaços do áudio (em amostras) com as divisas perto das marcas de 10 min
+    do vídeo original, cada uma no ponto mais quieto ao redor da marca."""
+    n = len(audio)
+    fim = deslocamento + n / taxa
+    cortes = [0]
+    marca = (int(deslocamento // BLOCO) + 1) * BLOCO
+    while marca < fim - PROCURA_CORTE:
+        if marca - deslocamento > PROCURA_CORTE:
+            a = int((marca - PROCURA_CORTE - deslocamento) * taxa)
+            b = int((marca + PROCURA_CORTE - deslocamento) * taxa)
+            janela = audio[a:b]
+            q = taxa // 10  # quadros de 0,1 s
+            m = len(janela) // q
+            energia = np.sqrt(np.mean(janela[: m * q].reshape(m, q) ** 2, axis=1) + 1e-12)
+            energia = np.convolve(energia, np.ones(5) / 5, mode="same")  # meio segundo
+            cortes.append(a + int(np.argmin(energia)) * q + q // 2)
+        marca += BLOCO
+    cortes.append(n)
+    return [(x, y) for x, y in zip(cortes, cortes[1:]) if y - x > taxa]
+
+
 def transcrever(audio: np.ndarray, duracao: float, cfg_whisper: dict, idioma: str | None,
                 deslocamento: float, progresso: Progresso) -> tuple[list[dict], str, dict]:
     """Transcreve com marcação de tempo de cada palavra.
@@ -215,29 +268,34 @@ def transcrever(audio: np.ndarray, duracao: float, cfg_whisper: dict, idioma: st
         try:
             modelo = WhisperModel(nome, device=dispositivo, compute_type=tipo,
                                   download_root=str(config.PASTA_WHISPER))
-            segs, info = modelo.transcribe(
-                audio, language=idioma or None, word_timestamps=True,
-                vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
-                beam_size=5, condition_on_previous_text=False,
-            )
             frases: list[dict] = []
-            for s in segs:
-                palavras = [
-                    {"i": round(w.start + deslocamento, 2), "f": round(w.end + deslocamento, 2),
-                     "p": w.word.strip()}
-                    for w in (s.words or []) if w.word.strip()
-                ]
-                frases.append({
-                    "i": round(s.start + deslocamento, 2),
-                    "f": round(s.end + deslocamento, 2),
-                    "texto": s.text.strip(),
-                    "palavras": palavras,
-                })
-                if duracao:
-                    progresso(min(s.end / duracao, 1.0),
-                              f"Transcrevendo: {hms(s.end)} de {hms(duracao)}")
+            lingua = idioma
+            for a, b in blocos_do_relogio(audio, deslocamento):
+                inicio = deslocamento + a / TAXA  # onde este bloco começa no vídeo original
+                segs, info = modelo.transcribe(
+                    audio[a:b], language=lingua or None, word_timestamps=True,
+                    vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
+                    beam_size=5, condition_on_previous_text=False, temperature=0.0,
+                )
+                lingua = lingua or info.language  # o 1º bloco decide o idioma dos outros
+                for s in segs:
+                    palavras = [
+                        {"i": round(w.start + inicio, 2), "f": round(w.end + inicio, 2),
+                         "p": w.word.strip()}
+                        for w in (s.words or []) if w.word.strip()
+                    ]
+                    frases.append({
+                        "i": round(s.start + inicio, 2),
+                        "f": round(s.end + inicio, 2),
+                        "texto": s.text.strip(),
+                        "palavras": palavras,
+                    })
+                    feito = inicio - deslocamento + s.end
+                    if duracao:
+                        progresso(min(feito / duracao, 1.0),
+                                  f"Transcrevendo: {hms(feito)} de {hms(duracao)}")
             usado = {"modelo": nome, "dispositivo": dispositivo}
-            return frases, info.language, usado
+            return frases, lingua or "pt", usado
         except Exception as e:  # noqa: BLE001 - qualquer falha de GPU cai pro CPU
             ultimo_erro = e
             progresso(0.0, f"Não deu na {dispositivo} ({type(e).__name__}: {e}); "

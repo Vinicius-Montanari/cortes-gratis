@@ -112,15 +112,57 @@ class Provedor:
             "model": self.modelo,
             "messages": [{"role": "system", "content": sistema},
                          {"role": "user", "content": usuario}],
-            "temperature": 0.3,
+            # Temperatura 0 e semente fixa: o mesmo trecho tira a mesma nota
+            # (com 0,3 a nota variava 1 ponto e decidia se virava clipe).
+            "temperature": 0,
             "response_format": {"type": "json_object"},
         }
+        if self.nome in ("groq", "ollama"):  # o Gemini (modo OpenAI) não aceita semente
+            corpo["seed"] = SEMENTE
         timeout = 600 if self.nome == "ollama" else 120
         r = _requisicao(self.url + "/chat/completions", self.chave, corpo, timeout)
         try:
             return r["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError) as e:
             raise ErroIA(f"resposta estranha: {str(r)[:300]}") from e
+
+
+SEMENTE = 42
+
+
+# ------------------------------------------------------------------ cache de respostas
+# A mesma pergunta (mesmo trecho, mesmo texto) devolve a resposta guardada:
+# rodar de novo, ou rodar um pedaço maior da mesma live, dá a mesma nota e não
+# gasta cota. Fica em dados/cache-ia, um arquivo por pergunta.
+
+def _chave_cache(*partes: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for parte in partes:
+        h.update(parte.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def cache_ler(chave: str) -> dict | None:
+    from .. import config
+    arq = config.DADOS / "cache-ia" / chave[:2] / f"{chave}.json"
+    try:
+        return json.loads(arq.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def cache_gravar(chave: str, dados: dict) -> None:
+    from .. import config
+    pasta = config.DADOS / "cache-ia" / chave[:2]
+    try:
+        pasta.mkdir(parents=True, exist_ok=True)
+        tmp = pasta / f"{chave}.tmp"
+        tmp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(pasta / f"{chave}.json")
+    except OSError:
+        pass  # sem cache não é erro
 
 
 class Cadeia:
@@ -137,6 +179,7 @@ class Cadeia:
         self._fora: set[str] = set()
         self.usadas: dict[str, int] = {}
         self.ultimo = ""
+        self._rotulo_ultimo = ""
 
     def proximo(self) -> Provedor | None:
         """A IA que vai ser usada no próximo pedido (se nada falhar)."""
@@ -147,6 +190,18 @@ class Cadeia:
         return None
 
     def pedir_json(self, sistema: str, usuario: str) -> dict | list:
+        chave = _chave_cache("texto-v1", sistema, usuario)
+        guardado = cache_ler(chave)
+        if guardado and "dados" in guardado:
+            self.ultimo = guardado.get("provedor", "")
+            rot = guardado.get("rotulo", self.ultimo) + " (guardada)"
+            self.usadas[rot] = self.usadas.get(rot, 0) + 1
+            return guardado["dados"]
+        dados = self._pedir_json(sistema, usuario)
+        cache_gravar(chave, {"provedor": self.ultimo, "rotulo": self._rotulo_ultimo, "dados": dados})
+        return dados
+
+    def _pedir_json(self, sistema: str, usuario: str) -> dict | list:
         erros = []
         for p in self.provedores:
             if p.nome in self._fora:
@@ -163,6 +218,7 @@ class Cadeia:
                     dados = extrair_json(resposta)
                     self.usadas[p.rotulo] = self.usadas.get(p.rotulo, 0) + 1
                     self.ultimo = p.nome  # quem respondeu (a régua da IA local é outra)
+                    self._rotulo_ultimo = p.rotulo
                     return dados
                 except ErroCota as e:
                     # Limite por minuto: espera um pouco e tenta de novo.

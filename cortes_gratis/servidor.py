@@ -461,6 +461,72 @@ async def cortar(pid: str, request: Request):
     return {"ok": True}
 
 
+def _refazer(p: pipeline.Projeto, ids: list[int]) -> None:
+    """Põe na fila o corte (ou refação) desses clipes."""
+    p.cancelar.clear()
+    p.dados["estado"] = "na fila"
+    p.salvar()
+
+    def tarefa() -> None:
+        p.dados["estado"] = "rodando"
+        try:
+            pipeline.cortar(p, ids)
+            p.dados["estado"] = "pronto"
+            p.log("Clipes prontos")
+        except pipeline.Cancelado:
+            p.dados["estado"] = "pronto"
+            p.log("Corte cancelado.")
+        except Exception as e:  # noqa: BLE001
+            p.dados["estado"] = "erro"
+            p.dados["erro"] = str(e)
+            p.log(f"Erro: {e}")
+        finally:
+            p.salvar()
+
+    _enfileirar(p, tarefa)
+
+
+@app.post("/api/projetos/{pid}/legenda")
+async def corrigir_legenda(pid: str, request: Request):
+    """Troca palavras da legenda de um clipe e refaz ele."""
+    p = _projeto(pid)
+    corpo = await request.json()
+    try:
+        cid = int(corpo.get("clipe"))
+        feitas = pipeline.corrigir_legenda(p, cid, corpo.get("trocas") or [])
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    if feitas and corpo.get("refazer", True) and any(cl["id"] == cid for cl in p.dados.get("clipes", [])):
+        _refazer(p, [cid])
+    return {"ok": True, "trocas": feitas}
+
+
+@app.post("/api/projetos/{pid}/trecho")
+async def novo_trecho(pid: str, request: Request):
+    """Cria um clipe a partir de um início e fim escolhidos (ex.: achado na busca)."""
+    p = _projeto(pid)
+    corpo = await request.json()
+    try:
+        ini = pipeline.analise.para_segundos(corpo.get("inicio"))
+        fim = pipeline.analise.para_segundos(corpo.get("fim"))
+        cid = pipeline.novo_trecho(p, float(ini), float(fim), str(corpo.get("titulo") or ""),
+                                   str(corpo.get("gancho") or ""))
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    if corpo.get("cortar", True):
+        _refazer(p, [cid])
+    return {"ok": True, "id": cid}
+
+
+@app.get("/api/projetos/{pid}/busca")
+def buscar(pid: str, texto: str, limite: int = 20):
+    """Procura uma fala na transcrição do projeto."""
+    p = _projeto(pid)
+    if not (p.pasta / "transcricao.json").exists():
+        raise HTTPException(409, "esse projeto ainda não foi transcrito")
+    return pipeline.buscar_fala(p, texto, max(1, min(limite, 100)))
+
+
 @app.delete("/api/projetos/{pid}/clipes/{cid}")
 def apagar_clipe(pid: str, cid: int):
     pipeline.remover_clipe(_projeto(pid), cid)

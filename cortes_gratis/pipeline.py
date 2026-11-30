@@ -192,6 +192,16 @@ def rodar(p: Projeto) -> None:
         p.log(f"Erro: {e}")
     finally:
         p.salvar()
+        liberar_placa(cfg)
+
+
+def liberar_placa(cfg: dict) -> None:
+    """Terminou (ou parou): tira as IAs locais da placa de vídeo na hora, em vez
+    de esperar os 5 min do Ollama. Assim o agente de edição pelo MCP (ou um
+    jogo, ou outro programa) pega a placa inteira logo depois do corte."""
+    from . import ollama_local
+    ollama_local.descarregar(cfg["ia"]["ollama"].get("url"),
+                             [cfg["ia"]["ollama"].get("modelo"), cfg["visao"].get("modelo_local")])
 
 
 def cortar(p: Projeto, ids: list[int], cfg: dict | None = None) -> None:
@@ -225,6 +235,84 @@ def cortar(p: Projeto, ids: list[int], cfg: dict | None = None) -> None:
         c["escolhido"] = True
         p.dados["clipes"] = sorted(clipes.values(), key=lambda x: x["id"])
         p.log(f"Clipe {cid} pronto: {c.get('titulo')}")
+
+
+def _normal(t: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t.lower())
+    return "".join(ch for ch in t if ch.isalnum())
+
+
+def corrigir_legenda(p: Projeto, cid: int, trocas: list[dict]) -> int:
+    """Troca palavras da transcrição dentro do clipe `cid` (ex.: o Whisper
+    escreveu "DGELET" e era "the jet"). Aceita frases de várias palavras.
+    Devolve quantas trocas fez. Depois é só refazer o clipe."""
+    c = next((x for x in p.dados.get("candidatos", []) if x["id"] == cid), None)
+    if not c:
+        raise ValueError("clipe não encontrado")
+    frases = p.ler("transcricao.json")
+    feitas = 0
+    for t in trocas:
+        de = [_normal(x) for x in str(t.get("de", "")).split() if _normal(x)]
+        para = str(t.get("para", "")).strip()
+        if not de:
+            continue
+        for fr in frases:
+            if fr["f"] < c["inicio"] or fr["i"] > c["fim"]:
+                continue
+            ws = fr.get("palavras", [])
+            k = 0
+            while k + len(de) <= len(ws):
+                if [_normal(w["p"]) for w in ws[k:k + len(de)]] == de:
+                    # A troca vira palavras separadas, dividindo o tempo entre elas
+                    # (a legenda pinta uma por vez; "the jet" são duas).
+                    ini, fim = ws[k]["i"], ws[k + len(de) - 1]["f"]
+                    novas = para.split()
+                    passo = (fim - ini) / max(len(novas), 1)
+                    ws[k:k + len(de)] = [{"i": round(ini + j * passo, 2), "f": round(ini + (j + 1) * passo, 2),
+                                          "p": t} for j, t in enumerate(novas)]
+                    feitas += 1
+                    k += max(len(novas), 1)
+                    continue
+                k += 1
+            fr["palavras"] = [w for w in ws if w["p"]]
+            fr["texto"] = " ".join(w["p"] for w in fr["palavras"])
+    if feitas:
+        (p.pasta / "transcricao.json").write_text(json.dumps(frases, ensure_ascii=False), "utf-8")
+        p.log(f"Legenda do clipe {cid}: {feitas} troca(s)")
+    return feitas
+
+
+def novo_trecho(p: Projeto, inicio: float, fim: float, titulo: str = "", gancho: str = "") -> int:
+    """Cria um trecho escolhido à mão (fora dos que a IA avaliou)."""
+    if fim - inicio < 3:
+        raise ValueError("o trecho precisa ter pelo menos 3 segundos")
+    cands = p.dados.setdefault("candidatos", [])
+    cid = max((c["id"] for c in cands), default=0) + 1
+    cands.append({"id": cid, "inicio": round(inicio, 2), "fim": round(fim, 2), "pico": round(inicio, 1),
+                  "nota": 0, "manual": True, "motivo": "trecho escolhido à mão",
+                  "titulo": (titulo or f"Trecho {cid}")[:80], "gancho": gancho.strip().upper()[:50]})
+    p.salvar()
+    return cid
+
+
+def buscar_fala(p: Projeto, texto: str, limite: int = 20) -> list[dict]:
+    """Frases da transcrição que contêm `texto` (sem ligar pra acento e maiúscula)."""
+    alvo = " ".join(_normal(x) for x in texto.split() if _normal(x))
+    if not alvo:
+        return []
+    frases = p.ler("transcricao.json")
+    achadas = []
+    for k, fr in enumerate(frases):
+        normal = " ".join(_normal(x) for x in fr["texto"].split() if _normal(x))
+        if alvo in normal:
+            antes = frases[k - 1]["texto"] if k else ""
+            depois = frases[k + 1]["texto"] if k + 1 < len(frases) else ""
+            achadas.append({"inicio": fr["i"], "fim": fr["f"], "texto": fr["texto"],
+                            "antes": antes, "depois": depois})
+            if len(achadas) >= limite:
+                break
+    return achadas
 
 
 def apagar_projeto(p: Projeto) -> None:

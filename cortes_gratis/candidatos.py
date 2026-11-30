@@ -53,6 +53,21 @@ def pontos_reacao(texto: str) -> float:
     return float(n)
 
 
+def _movel(x: np.ndarray, janela: int, func, deslocamento: float = 0.0, passo: int = 5) -> np.ndarray:
+    """func (mediana) numa janela móvel, calculada a cada `passo` segundos
+    alinhados ao relógio do vídeo original (não ao começo do trecho)."""
+    n = len(x)
+    primeiro = int((-deslocamento) % passo)
+    pontos = list(range(primeiro, n, passo)) or [0]
+    vals = np.array([func(x[max(0, i - janela // 2): i + janela // 2 + 1]) for i in pontos])
+    saida = np.empty(n, dtype=np.float32)
+    for k, i in enumerate(pontos):
+        a = 0 if k == 0 else i
+        b = pontos[k + 1] if k + 1 < len(pontos) else n
+        saida[a:b] = vals[k]
+    return saida
+
+
 def _suavizar(x: np.ndarray, janela: int) -> np.ndarray:
     if len(x) == 0 or janela <= 1:
         return x
@@ -68,12 +83,10 @@ def nota_por_segundo(frases: list[dict], db: list[float], deslocamento: float) -
     vol = np.array(db, dtype=np.float32)
 
     # 1) Volume acima do normal daquele pedaço da live (mediana móvel de 2 min),
-    #    em unidades de "desvio típico". Assim live baixa e live alta funcionam igual.
-    janela = 120
-    base = np.array([np.median(vol[max(0, i - janela // 2): i + janela // 2 + 1])
-                     for i in range(0, n, 5)])
-    base = np.repeat(base, 5)[:n]
-    desvio = np.median(np.abs(vol - base)) + 1.0
+    #    em unidades de "desvio típico" (dos 10 min em volta). Tudo local: o
+    #    resto do vídeo não muda a régua, então 1 h ou 2 h dão a mesma nota.
+    base = _movel(vol, 120, np.median, deslocamento)
+    desvio = _movel(np.abs(vol - base), 600, np.median, deslocamento) + 1.0
     alto = np.clip((vol - base) / desvio, 0, 4)
 
     # 2) Subida brusca: silêncio seguido de explosão.
@@ -131,9 +144,16 @@ FRASES_MINIMAS = 2
 ESTOURO_DB = 15.0
 
 
+BLOCO = 600  # 10 min do relógio da live
+
+
 def achar(frases: list[dict], energia: dict, quantos: int = 24,
           dur_min: float = 20, dur_max: float = 60) -> list[dict]:
-    """Devolve até `quantos` trechos candidatos, sem sobreposição, em ordem de tempo."""
+    """Trechos candidatos, sem sobreposição, em ordem de tempo.
+
+    `quantos` é por hora de vídeo. A escolha é feita por bloco de 10 min do
+    relógio da live (0:00, 0:10...), cada um com a sua cota: assim a mesma
+    hora dá os mesmos trechos, rodando 1 h ou 2 h."""
     db = energia["db"]
     desl = float(energia.get("deslocamento") or 0.0)
     nota = nota_por_segundo(frases, db, desl)
@@ -146,14 +166,24 @@ def achar(frases: list[dict], energia: dict, quantos: int = 24,
     usados: list[tuple[float, float]] = []
     pulados: list[tuple[float, float]] = []  # trechos já descartados por pouca fala
     saida: list[dict] = []
-    ordem = np.argsort(-nota)
     alvo = (dur_min + dur_max) / 2  # duração ideal, ~40 s
     tempos_palavras = sorted(w["i"] for f in frases for w in f.get("palavras", []))
-    volume_tipico = float(np.median(db)) if db else -60.0
+    tipico = _movel(np.array(db, dtype=np.float32), 600, np.median, desl)  # volume normal ao redor
+    cota = max(1, round(quantos * BLOCO / 3600))
+
+    # Segundos agrupados pelo bloco de 10 min do relógio; em cada bloco, do mais animado pro menos.
+    por_bloco: dict[int, list[int]] = {}
+    for s in range(len(nota)):
+        por_bloco.setdefault(int((desl + s) // BLOCO), []).append(s)
+    ordem: list[int] = []
+    for k in sorted(por_bloco):
+        ordem += sorted(por_bloco[k], key=lambda s: (-round(float(nota[s]), 4), s))
+    no_bloco: dict[int, int] = {}
 
     for s in ordem:
-        if len(saida) >= quantos or nota[s] <= 0.3:
-            break
+        bloco = int((desl + s) // BLOCO)
+        if no_bloco.get(bloco, 0) >= cota or nota[s] <= 0.3:
+            continue
         pico = desl + float(s)
         if any(a - 3 <= pico <= b + 3 for a, b in usados + pulados):
             continue
@@ -177,10 +207,11 @@ def achar(frases: list[dict], energia: dict, quantos: int = 24,
         # numa VOD de GTA: 60 s dirigindo com uma frase só passaram como clipe).
         # Exceção: um estouro de volume bem acima do normal (explosão, grito).
         pouca_fala = fala_por_s < FALA_MINIMA or n_frases < FRASES_MINIMAS
-        if pouca_fala and volume_max - volume_tipico < ESTOURO_DB:
+        if pouca_fala and volume_max - float(tipico[int(s)]) < ESTOURO_DB:
             pulados.append((ini, fim))
             continue
         usados.append((ini, fim))
+        no_bloco[bloco] = no_bloco.get(bloco, 0) + 1
         saida.append({
             "inicio": ini,
             "fim": fim,

@@ -6,3 +6,4 @@ fastapi>=0.110
 uvicorn>=0.29
 numpy>=1.24
 hf_xet>=1.0          # baixa o modelo do Whisper mais rápido (e sem aviso no console)
+mcp>=2.0             # servidor MCP (python -m cortes_gratis --mcp)

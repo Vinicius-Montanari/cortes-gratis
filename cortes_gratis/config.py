@@ -83,8 +83,8 @@ PADRAO: dict = {
     "corte": {
         "nota_minima": 6,       # clipes com nota menor são descartados
         "ajuste_local": 1,      # a IA local é mais boazinha: exige 1 ponto a mais dela
-        "max_clipes": 8,
-        "candidatos": 24,       # quantos trechos a IA avalia
+        "max_clipes": 8,        # por hora de vídeo (contada no relógio da live)
+        "candidatos": 24,       # quantos trechos a IA avalia, por hora de vídeo
         "dur_min": 20,
         "dur_max": 60,
         "layout": "desfocado",  # desfocado, quadrado, centro ou camera

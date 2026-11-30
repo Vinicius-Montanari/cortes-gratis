@@ -248,3 +248,18 @@ def garantir_pronto(modelo: str, aviso: Callable[[str], None],
 def desinstalar() -> None:
     parar()
     shutil.rmtree(config.PASTA_OLLAMA, ignore_errors=True)
+
+
+def descarregar(url_cfg: str | None, modelos: list[str]) -> None:
+    """Tira esses modelos da placa de vídeo agora (keep_alive 0), sem desligar
+    o Ollama. Usado no fim do corte, pra placa ficar livre pro agente de
+    edição (MCP) ou pra outro programa. Se o Ollama não estiver rodando, nada."""
+    import json as _json
+    import urllib.request as _req
+    for modelo in dict.fromkeys(m for m in modelos if m):
+        try:
+            corpo = _json.dumps({"model": modelo, "keep_alive": 0}).encode()
+            _req.urlopen(_req.Request(base_api(url_cfg) + "/api/generate", data=corpo,
+                                      headers={"Content-Type": "application/json"}), timeout=10).read()
+        except Exception:  # noqa: BLE001 - desligado ou modelo não carregado: tudo bem
+            pass

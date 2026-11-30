@@ -3,6 +3,7 @@
     python -m cortes_gratis              abre a interface no navegador
     python -m cortes_gratis LINK         corta direto pelo terminal, sem interface
     python -m cortes_gratis --instalar   baixa o ffmpeg (o instalar.bat chama isto)
+    python -m cortes_gratis --mcp        servidor MCP (pra Claude e outros assistentes)
 """
 from __future__ import annotations
 
@@ -103,7 +104,14 @@ def main() -> None:
     ap.add_argument("--instalar", action="store_true", help="baixa o ffmpeg e sai")
     ap.add_argument("--instalar-ia-local", nargs="?", const="", metavar="MODELO",
                     help="instala a IA local (Ollama) e baixa o modelo, mostrando tudo aqui")
+    ap.add_argument("--mcp", action="store_true",
+                    help="servidor MCP pelo stdio (Claude Code, Claude Desktop e outros)")
     args = ap.parse_args()
+
+    if args.mcp:  # nada pode ir pro stdout antes disto: é o canal do MCP
+        from .mcp_servidor import main as mcp_main
+        mcp_main()
+        return
 
     from . import config, ferramentas
     config.preparar_pastas()
@@ -131,6 +139,11 @@ def main() -> None:
     if not args.sem_navegador:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     from .servidor import app  # objeto direto: funciona também dentro do .exe
+    # Diz em que porta está rodando (o MCP lê isto pra achar o programa).
+    import json
+    import os
+    (config.DADOS / "servidor.json").write_text(
+        json.dumps({"porta": porta, "pid": os.getpid()}), encoding="utf-8")
     uvicorn.run(app, host="127.0.0.1", port=porta, log_level="warning")
 
 

@@ -103,17 +103,23 @@ def avaliar(cands: list[dict], frases: list[dict], energia: dict, fonte: dict,
     while feitos < len(cands):
         prox = cadeia.proximo()
         n = POR_PERGUNTA_LOCAL if prox is None or prox.nome == "ollama" else POR_PERGUNTA_NUVEM
-        grupo = cands[feitos:feitos + n]
+        # Na nuvem vão vários por pergunta, mas sem misturar blocos de 10 min
+        # do relógio: assim a mesma hora gera as mesmas perguntas (e o cache acerta).
+        bloco = int(cands[feitos]["inicio"] // 600)
+        grupo = [c for c in cands[feitos:feitos + n] if int(c["inicio"] // 600) == bloco]
         progresso(feitos / len(cands), f"IA avaliando o trecho {feitos + 1}"
                   + (f" a {feitos + len(grupo)}" if len(grupo) > 1 else "") + f" de {len(cands)}")
         feitos += len(grupo)
         aviso_lote = ("Cada trecho é independente: escreva título e gancho próprios pra cada um.\n\n"
                       if len(grupo) > 1 else "")
+        # Na pergunta, os trechos são numerados 1, 2... dentro do grupo (o id do
+        # projeto muda conforme o tamanho do trecho analisado; a pergunta não).
+        no_grupo = [dict(c, id=k + 1) for k, c in enumerate(grupo)]
         usuario = (f"Vídeo: {fonte.get('titulo', '')}\nCanal: {fonte.get('canal', '')}\n\n"
                    + aviso_lote
-                   + "\n\n".join(_bloco(c, linhas_de[c["id"]], db, desl) for c in grupo))
+                   + "\n\n".join(_bloco(g, linhas_de[c["id"]], db, desl) for g, c in zip(no_grupo, grupo)))
         resposta = cadeia.pedir_json(sistema, usuario)
-        for c, a in zip(grupo, _casar(resposta, grupo)):
+        for c, a in zip(grupo, _casar(resposta, no_grupo)):
             c["avaliado_por"] = cadeia.ultimo
             if not a:
                 c.update(nota=0, motivo="a IA não avaliou este trecho")
@@ -236,14 +242,21 @@ def passou(c: dict, cfg: dict) -> bool:
 
 
 def escolher(cands: list[dict], cfg: dict) -> list[dict]:
-    """Fica com os melhores acima da nota mínima, sem sobrepor, em ordem de tempo."""
+    """Fica com os melhores acima da nota mínima, sem sobrepor, em ordem de tempo.
+
+    O limite (`max_clipes`) é por hora do relógio da live (0:00–1:00,
+    1:00–2:00...): uma hora boa no fim do vídeo não tira vaga de outra."""
     cc = cfg["corte"]
-    bons = sorted((c for c in cands if passou(c, cfg)), key=lambda c: -c["nota"])
+    bons = sorted((c for c in cands if passou(c, cfg)),
+                  key=lambda c: (int(c["inicio"] // 3600), -c["nota"], c["inicio"]))
     final: list[dict] = []
+    por_hora: dict[int, int] = {}
     for c in bons:
-        if len(final) >= cc["max_clipes"]:
-            break
+        hora = int(c["inicio"] // 3600)
+        if por_hora.get(hora, 0) >= cc["max_clipes"]:
+            continue
         if any(not (c["fim"] <= o["inicio"] or c["inicio"] >= o["fim"]) for o in final):
             continue  # depois do ajuste da IA, dois trechos podem ter encostado
         final.append(c)
+        por_hora[hora] = por_hora.get(hora, 0) + 1
     return sorted(final, key=lambda c: c["inicio"])
